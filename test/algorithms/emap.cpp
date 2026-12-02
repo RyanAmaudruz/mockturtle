@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <kitty/print.hpp>
 #include <lorina/genlib.hpp>
 #include <lorina/super.hpp>
 #include <mockturtle/algorithms/emap.hpp>
@@ -1129,6 +1130,74 @@ std::vector<double> check_recovery_mapping( Ntk const& source, cell_view<block_n
 }
 
 } // namespace
+
+TEST_CASE( "Emap visits the PO driver through overlapping half-adder candidates", "[emap][emap_recovery][emap_ha_order]" )
+{
+  aig_network aig;
+  auto const a = aig.create_pi(), b = aig.create_pi();
+  emap_params ps;
+  ps.map_multioutput = true;
+  ps.use_match_alternatives = false;
+  ps.area_flow_rounds = ps.ela_rounds = ps.eswp_rounds = 0;
+  emap_stats st;
+
+  SECTION( "dense-3947 with a PO driven by a carry consumer" )
+  {
+    auto lib = recovery_tech_library(
+        "GATE inv 0.35 O=!a; PIN * UNKNOWN 1 999 1.35 0 1.35 0\n"
+        "GATE nor 4.35 O=!(a+b); PIN * UNKNOWN 1 999 0.6 0 0.6 0\n"
+        "GATE ha 3.35 C=!(a*b); PIN * UNKNOWN 1 999 0.75 0 0.75 0\n"
+        "GATE ha 3.35 S=!(a^b); PIN * UNKNOWN 1 999 1.05 0 1.05 0\n" );
+    auto const c = aig.create_pi();
+    auto const carry = aig.create_and( c, b );
+    auto const neither = aig.create_and( !c, !b );
+    auto const sum = aig.create_nor( carry, neither );
+    auto const driver = aig.create_and( !a, carry );
+    // Both dangling fanouts participate in tuple discovery.
+    aig.create_and( !carry, !sum );
+    aig.create_and( sum, !carry );
+    aig.create_po( driver );
+
+    auto const mapped = emap( aig, lib, ps, &st );
+    check_recovery_mapping( aig, mapped, ps, st );
+    CHECK( mapped.has_cell( mapped.get_node( mapped.po_at( 0 ) ) ) );
+  }
+
+  SECTION( "dense-5476 with only the sum pin live" )
+  {
+    auto lib = recovery_tech_library(
+        "GATE inv 0.1 O=!a; PIN * UNKNOWN 1 999 0.15 0 0.15 0\n"
+        "GATE ha 1.6 C=!(a*b); PIN * UNKNOWN 1 999 1.35 0 1.35 0\n"
+        "GATE ha 1.6 S=a^b; PIN * UNKNOWN 1 999 1.35 0 1.35 0\n" );
+    auto const carry = aig.create_and( a, b );
+    auto const lower = aig.create_and( b, carry );
+    auto const neither = aig.create_and( !a, !b );
+    aig.create_nor( lower, neither );
+    aig.create_and( a, carry );
+    auto const a_only = aig.create_and( a, !b );
+    auto const b_only = aig.create_and( !a, b );
+    aig.create_po( !aig.create_nor( a_only, b_only ) );
+
+    ps.area_oriented_mapping = true;
+    auto const mapped = emap( aig, lib, ps, &st );
+    check_recovery_mapping( aig, mapped, ps, st );
+    auto const po = mapped.po_at( 0 );
+    auto const ha = mapped.get_node( po );
+    REQUIRE( mapped.has_cell( ha ) );
+    auto const& cell = mapped.get_cell( ha );
+    REQUIRE( cell.name == "ha" );
+    REQUIRE( cell.gates.size() == 2u );
+    CHECK( cell.gates[0].output_name == "C" );
+    CHECK( kitty::to_hex( cell.gates[0].function ) == "7" );
+    CHECK( cell.gates[1].output_name == "S" );
+    CHECK( kitty::to_hex( cell.gates[1].function ) == "6" );
+    CHECK( mapped.get_output_pin( po ) == 1u );
+    CHECK( mapped.fanout_size_pin( ha, 0 ) == 0u );
+    CHECK( mapped.fanout_size_pin( ha, 1 ) == 1u );
+    CHECK( mapped.num_gates() == 1u );
+    CHECK( st.area == Approx( 1.6 ) );
+  }
+}
 
 TEST_CASE( "Emap retains physical full adders with unused outputs", "[emap][emap_recovery]" )
 {
