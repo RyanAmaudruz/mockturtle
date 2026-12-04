@@ -35,6 +35,8 @@
 
 #include "../traits.hpp"
 
+#include <algorithm>
+
 #include <fmt/format.h>
 #include <kitty/constructors.hpp>
 #include <kitty/dynamic_truth_table.hpp>
@@ -154,6 +156,27 @@ public:
     {
       pp.clear();
       pin_names.clear();
+    }
+
+    /* All outputs of one physical cell share the input order of its first
+       output. Keep each timing arc attached to its named input. */
+    auto const first = std::find_if( gates.begin(), gates.end(), [&]( auto const& g ) { return g.name == name; } );
+    if ( first != gates.end() && pp.size() == first->pins.size() )
+    {
+      std::vector<pin> ordered;
+      for ( auto const& input : first->pins )
+      {
+        auto it = std::find_if( pp.begin(), pp.end(), [&]( auto const& p ) { return p.name == input.name; } );
+        if ( it == pp.end() )
+          break;
+        ordered.push_back( *it );
+      }
+      if ( ordered.size() == pp.size() )
+      {
+        pp = std::move( ordered );
+        for ( std::size_t i = 0; i < pp.size(); ++i )
+          pin_names[i] = pp[i].name;
+      }
     }
 
     uint32_t num_vars = pin_names.size();
