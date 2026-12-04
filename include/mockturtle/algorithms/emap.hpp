@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1021,6 +1022,16 @@ private:
       }
     }
 
+    for ( auto const& matches : multi_node_match )
+    {
+      auto const& pair = matches.front();
+      if ( node_match[pair[0].node_index].multioutput_match[0] &&
+           live_output( pair[0].node_index ) != live_output( pair[1].node_index ) )
+      {
+        compute_required_time( true );
+        return compute_mapping_exact_reversed<false>( true );
+      }
+    }
     return true;
   }
 
@@ -1609,11 +1620,70 @@ private:
     ++cuts_total;
   }
 
+  bool live_output( uint32_t index ) const
+  {
+    return node_match[index].map_refs[0] || node_match[index].map_refs[1];
+  }
+
+  uint32_t sibling_output( uint32_t index ) const
+  {
+    auto const& info = node_tuple_match[index];
+    return multi_node_match[info.index][0][info.lowest_index ? 1 : 0].node_index;
+  }
+
+  double cell_area( composed_gate<NInputs> const& gate ) const
+  {
+    double cost = gate.root->area;
+    for ( auto child : gate.fanin )
+      if ( child->root )
+        cost += cell_area( *child );
+    return cost;
+  }
+
+  double inverter_area() const
+  {
+    return lib_inv_id == UINT32_MAX ? lib_inv_area : library.get_gates()[lib_inv_id].area;
+  }
+
+  /* A reference changes the physical area only on the first or last live pin. */
+  template<bool Physical = false>
+  double marginal_area( uint32_t index, unsigned phase ) const
+  {
+    auto const& d = node_match[index];
+    if ( !d.multioutput_match[phase] )
+    {
+      if constexpr ( Physical )
+      {
+        auto gate = d.best_gate[phase] ? d.best_gate[phase] : d.best_gate[phase ^ 1];
+        if ( gate )
+          return cell_area( *gate->root );
+      }
+      return d.area[phase];
+    }
+    auto other = sibling_output( index );
+    auto direct = d.best_gate[0] ? 0 : 1;
+    return node_match[other].multioutput_match[0] && live_output( other ) ? 0 : d.best_gate[direct]->root->root->area;
+  }
+
+  bool owns_cell( uint32_t index ) const
+  {
+    return node_tuple_match[index].lowest_index || !live_output( sibling_output( index ) );
+  }
+
   template<bool DO_AREA>
   bool compute_mapping()
   {
-    for ( auto const& n : topo_order )
+    auto ordinary = [&]( auto const& n ) {
+      match_phase<DO_AREA>( n, 0 );
+      match_phase<DO_AREA>( n, 1 );
+      match_drop_phase<DO_AREA, false>( n );
+      auto const& d = node_match[ntk.node_to_index( n )];
+      return ( d.best_gate[0] || d.best_gate[1] ) &&
+             d.arrival[0] <= d.required[0] + epsilon && d.arrival[1] <= d.required[1] + epsilon;
+    };
+    for ( auto it = topo_order.begin(); it != topo_order.end(); ++it )
     {
+      auto const n = *it;
       uint32_t index = ntk.node_to_index( n );
 
       /* reset mapping */
@@ -1641,14 +1711,36 @@ private:
         }
       }
 
-      /* match positive phase */
-      match_phase<DO_AREA>( n, 0u );
-
-      /* match negative phase */
-      match_phase<DO_AREA>( n, 1u );
-
-      /* try to drop one phase */
-      match_drop_phase<DO_AREA, false>( n );
+      if ( node_match[index].multioutput_match[0] )
+      {
+        if ( node_tuple_match[index].lowest_index )
+        {
+          /* Intervening consumers may read this projection before the upper root. */
+          propagate_arrival_node( n );
+          continue;
+        }
+        auto const lo = sibling_output( index );
+        auto& lower = node_match[lo];
+        auto const saved_lower = lower;
+        auto const saved_upper = node_match[index];
+        if ( ntk.node_to_index( *std::prev( it ) ) != lo )
+          for ( unsigned p = 0; p < 2; ++p )
+            lower.required[p] = std::min( lower.required[p], lower.arrival[p] );
+        bool const lower_ok = ordinary( ntk.index_to_node( lo ) );
+        lower.required[0] = saved_lower.required[0];
+        lower.required[1] = saved_lower.required[1];
+        if ( !lower_ok || !ordinary( n ) )
+        {
+          lower = saved_lower;
+          node_match[index] = saved_upper;
+          propagate_arrival_node( n );
+          continue;
+        }
+      }
+      else
+      {
+        ordinary( n );
+      }
 
       /* try a multi-output match */
       if constexpr ( DO_AREA )
@@ -1691,9 +1783,143 @@ private:
     return success;
   }
 
-  template<bool SwitchActivity>
-  bool compute_mapping_exact_reversed()
+  template<bool Add, bool SwitchActivity>
+  double reference_implementation( uint32_t index )
   {
+    auto const& d = node_match[index];
+    double cost = 0;
+    for ( unsigned p = 0; p < 2; ++p )
+    {
+      if ( !d.best_gate[p] || !( d.map_refs[p] || ( d.same_match && d.map_refs[p ^ 1] ) ) )
+        continue;
+      auto const& cut = cuts[index][d.best_cut[p]];
+      if constexpr ( Add )
+        cost += cut_ref<SwitchActivity>( cut, ntk.index_to_node( index ), p );
+      else
+        cost += cut_deref<SwitchActivity>( cut, ntk.index_to_node( index ), p );
+      if ( d.same_match && d.map_refs[p ^ 1] )
+        cost += SwitchActivity ? switch_activity[index] : inverter_area();
+    }
+    return cost;
+  }
+
+  template<bool SwitchActivity>
+  std::pair<double, double> rematch_exact( uint32_t index )
+  {
+    auto& d = node_match[index];
+    auto const incumbent = d;
+    auto const old_cost = reference_implementation<false, SwitchActivity>( index );
+    auto const n = ntk.index_to_node( index );
+    auto best = incumbent;
+    double best_cost = std::numeric_limits<double>::infinity();
+
+    /* The incumbent cuts are detached. Compare complete ordinary implementations
+       here, including a shared inverter or two independently used gates. */
+    auto consider = [&]() {
+      auto const cost = reference_implementation<true, SwitchActivity>( index );
+      reference_implementation<false, SwitchActivity>( index );
+      if ( cost < best_cost )
+      {
+        best_cost = cost;
+        best = d;
+      }
+    };
+
+    match_phase_exact<SwitchActivity>( n, 0 );
+    match_phase_exact<SwitchActivity>( n, 1 );
+    if ( d.best_gate[0] && d.best_gate[1] && d.map_refs[0] && d.map_refs[1] )
+    {
+      d.same_match = false;
+      consider();
+    }
+    auto const direct = d;
+    for ( unsigned p = 0; p < 2; ++p )
+    {
+      d = direct;
+      if ( !d.best_gate[p] )
+        continue;
+      if ( d.map_refs[p ^ 1] && d.arrival[p] > d.required[p ^ 1] - lib_inv_delay + epsilon )
+      {
+        /* Retry the available polarity under its live inverter's deadline. */
+        d.same_match = true;
+        d.best_gate[p] = nullptr;
+        d.required[p] = d.required[p ^ 1] - lib_inv_delay;
+        match_phase_exact<SwitchActivity>( n, p );
+        d.required[p] = incumbent.required[p];
+        if ( !d.best_gate[p] )
+          continue;
+      }
+      set_match_complemented_phase( index, p, d.arrival[p] + lib_inv_delay );
+      consider();
+    }
+    d = best;
+    return { old_cost, reference_implementation<true, SwitchActivity>( index ) };
+  }
+
+  /* The upper ordinary cone can make the lower output live. Keep its cut
+     attached until the upper trial can be unwound safely. */
+  template<bool SwitchActivity, class Iterator>
+  bool split_outputs( Iterator high, bool cleanup )
+  {
+    auto hi = ntk.node_to_index( *high );
+    auto lo = sibling_output( hi );
+    auto& upper = node_match[hi];
+    auto const saved = upper;
+    auto [old_hi, new_hi] = rematch_exact<SwitchActivity>( hi );
+    if ( upper.multioutput_match[0] )
+      return false;
+    auto& lower = node_match[lo];
+    auto const saved_lower = lower;
+    /* The native timing walk writes the current node and its selected fanins.
+       Keep those two-phase bounds for the real reverse pass. */
+    std::unordered_map<uint32_t, std::array<double, 2>> saved_bounds;
+    auto save_bounds = [&]( uint32_t i ) {
+      saved_bounds.try_emplace( i, std::array{ node_match[i].required[0], node_match[i].required[1] } );
+    };
+    for ( auto it = high; ntk.node_to_index( *it ) != lo; ++it )
+    {
+      auto i = ntk.node_to_index( *it );
+      if ( !live_output( i ) )
+        continue;
+      save_bounds( i );
+      if constexpr ( has_is_dont_touch_v<Ntk> )
+        if ( ntk.is_dont_touch( *it ) )
+          ntk.foreach_fanin( *it, [&]( auto f ) { save_bounds( ntk.node_to_index( ntk.get_node( f ) ) ); } );
+      auto const& d = node_match[i];
+      for ( unsigned p = 0; p < 2; ++p )
+        if ( d.best_gate[p] )
+          for ( auto leaf : cuts[i][d.best_cut[p]] )
+            save_bounds( leaf );
+      match_propagate_required( i );
+    }
+    auto [old_lo, new_lo] = rematch_exact<SwitchActivity>( lo );
+    for ( auto const& [i, bounds] : saved_bounds )
+      std::copy_n( bounds.begin(), 2, node_match[i].required );
+    if ( !lower.multioutput_match[0] )
+    {
+      if ( !cleanup || new_lo + new_hi < old_lo + old_hi - epsilon )
+        return true;
+
+      reference_implementation<false, SwitchActivity>( lo );
+      lower = saved_lower;
+      reference_implementation<true, SwitchActivity>( lo );
+    }
+    reference_implementation<false, SwitchActivity>( hi );
+    upper = saved;
+    reference_implementation<true, SwitchActivity>( hi );
+    return false;
+  }
+
+  template<bool SwitchActivity>
+  bool compute_mapping_exact_reversed( bool cleanup = false )
+  {
+    auto try_pair = [&]( auto const& n, uint32_t index ) {
+      if ( ps.map_multioutput && node_tuple_match[index].lowest_index && match_multioutput_exact<SwitchActivity>( n, true ) )
+        match_multioutput_propagate_required( n );
+      else
+        match_propagate_required( index );
+    };
+    std::vector<bool> recovered( multi_node_match.size() );
     for ( auto it = topo_order.rbegin(); it != topo_order.rend(); ++it )
     {
       if ( ntk.is_constant( *it ) || ntk.is_pi( *it ) )
@@ -1702,9 +1928,27 @@ private:
       const auto index = ntk.node_to_index( *it );
       auto& node_data = node_match[index];
 
-      /* skip not mapped nodes */
-      if ( !node_data.map_refs[0] && !node_data.map_refs[1] )
+      bool const was_paired = node_data.multioutput_match[0];
+      if ( was_paired && node_tuple_match[index].highest_index )
+      {
+        auto other = sibling_output( index );
+        if ( ( live_output( index ) || live_output( other ) ) &&
+             ( !cleanup || live_output( index ) != live_output( other ) ) )
+          recovered[node_tuple_match[index].index] = split_outputs<SwitchActivity>( it, cleanup );
+      }
+
+      if ( !live_output( index ) )
         continue;
+      if ( cleanup || was_paired )
+      {
+        match_propagate_required( index );
+        continue;
+      }
+      if ( node_tuple_match[index].lowest_index && recovered[node_tuple_match[index].index] )
+      {
+        try_pair( *it, index );
+        continue;
+      }
 
       /* don't touch box */
       if constexpr ( has_is_dont_touch_v<Ntk> )
@@ -1759,25 +2003,7 @@ private:
       /* try to drop one phase */
       match_drop_phase<true, true, SwitchActivity>( *it );
 
-      /* try a multi-output match */ /* TODO: fix the required time*/
-      if ( ps.map_multioutput && node_tuple_match[index].lowest_index )
-      {
-        bool mapped = match_multioutput_exact<SwitchActivity>( *it, true );
-
-        /* propagate required time for the selected gates */
-        if ( mapped )
-        {
-          match_multioutput_propagate_required( *it );
-        }
-        else
-        {
-          match_propagate_required( index );
-        }
-      }
-      else
-      {
-        match_propagate_required( index );
-      }
+      try_pair( *it, index );
     }
 
     double area_old = area;
@@ -2158,6 +2384,8 @@ private:
       }
     }
 
+    if ( !multi_node_match.empty() )
+      propagate_arrival_times( false );
     ++iteration;
 
     if constexpr ( ELA )
@@ -2235,10 +2463,12 @@ private:
       /* set the required time at POs */
       ntk.foreach_po( [&]( auto const& s ) {
         const auto index = ntk.node_to_index( ntk.get_node( s ) );
-        if ( ntk.is_complemented( s ) )
-          node_match[index].required[1] = required;
+        unsigned const phase = ntk.is_complemented( s );
+        /* An infeasible global target still protects the POs that met it. */
+        if ( !multi_node_match.empty() && ps.required_time != 0 && ps.required_time < delay - epsilon )
+          node_match[index].required[phase] = std::max<double>( ps.required_time, node_match[index].arrival[phase] );
         else
-          node_match[index].required[0] = required;
+          node_match[index].required[phase] = required;
       } );
 
       return;
@@ -2248,6 +2478,7 @@ private:
     ntk.foreach_po( [&]( auto const& s, uint32_t i ) {
       const auto index = ntk.node_to_index( ntk.get_node( s ) );
       uint8_t phase = ntk.is_complemented( s ) ? 1 : 0;
+      auto const previous = node_match[index].required[phase];
       if ( node_match[index].arrival[phase] > ps.required_times[i] + epsilon )
       {
         /* maintain the same delay */
@@ -2259,6 +2490,8 @@ private:
       {
         node_match[index].required[phase] = ps.required_times[i];
       }
+      if ( !multi_node_match.empty() )
+        node_match[index].required[phase] = std::min( previous, node_match[index].required[phase] );
     } );
   }
 
@@ -2270,7 +2503,7 @@ private:
     }
 
     /* return if mapping is area oriented */
-    if ( ps.area_oriented_mapping )
+    if ( ps.area_oriented_mapping && ( multi_node_match.empty() || ( exit_early && ps.required_times.empty() && ps.required_time == 0.0 ) ) )
       return;
 
     set_output_required_time( iteration == 1 );
@@ -2293,7 +2526,7 @@ private:
     }
   }
 
-  void propagate_arrival_times()
+  void propagate_arrival_times( bool finish_round = true )
   {
     area = 0.0f;
     inv = 0;
@@ -2345,6 +2578,9 @@ private:
 
       uint8_t use_phase = node_data.best_gate[0] != nullptr ? 0 : 1;
 
+      if ( !node_data.best_gate[use_phase] && !live_output( index ) )
+        continue;
+
       /* compute arrival of use_phase */
       supergate<NInputs> const* best_gate = node_data.best_gate[use_phase];
       double worst_arrival = 0;
@@ -2362,7 +2598,10 @@ private:
       /* compute area */
       if ( node_data.map_refs[use_phase] > 0 || ( node_data.same_match && ( node_match[index].map_refs[0] || node_match[index].map_refs[1] ) ) )
       {
-        area += node_data.area[use_phase];
+        if ( !node_data.multioutput_match[use_phase] )
+          area += node_data.area[use_phase];
+        else if ( node_tuple_match[index].highest_index || !live_output( sibling_output( index ) ) )
+          area += node_data.best_gate[use_phase]->root->root->area;
         if ( node_data.same_match && node_data.map_refs[use_phase ^ 1] > 0 )
         {
           area += lib_inv_area;
@@ -2378,6 +2617,8 @@ private:
         continue;
       }
 
+      if ( !node_data.best_gate[use_phase] && !node_data.map_refs[use_phase] )
+        continue;
       assert( node_data.best_gate[use_phase] != nullptr );
 
       best_gate = node_data.best_gate[use_phase];
@@ -2411,7 +2652,13 @@ private:
     } );
 
     /* return if mapping is area oriented */
-    ++iteration;
+    if ( finish_round )
+      ++iteration;
+    if ( !multi_node_match.empty() )
+    {
+      compute_required_time( finish_round );
+      return;
+    }
     if ( ps.area_oriented_mapping )
       return;
 
@@ -3030,7 +3277,8 @@ private:
     node_data.area[phase] = bg.area;
     node_data.flows[phase] = bg.flow;
 
-    if ( !both_phases )
+    /* A later pair split can make the currently unused phase live. */
+    if ( !both_phases && ( multi_node_match.empty() || node_data.best_gate[phase ^ 1] ) )
       return;
 
     node_data.same_match = true;
@@ -3192,7 +3440,7 @@ private:
       /* store local validity and comparison info */
       bool valid = true;
       bool is_best = true;
-      bool respects_required = true;
+      bool respects_required = mapped_multioutput || node_match[tuple_data[0].node_index].multioutput_match[0] == node_match[index].multioutput_match[0];
       double old_flow_sum = 0;
 
       /* iterate for each output of the multi-output gate */
@@ -3335,7 +3583,7 @@ private:
     multi_match_t const& tuple_data = multi_node_match[node_tuple_match[index].index][0];
 
     /* local values storage */
-    std::array<float, max_multioutput_output_size> best_exact_area;
+    std::array<float, max_multioutput_output_size> best_exact_area{};
 
     for ( int j = max_multioutput_output_size - 1; j >= 0; --j )
     {
@@ -3366,19 +3614,20 @@ private:
       if ( node_match[node_index].map_refs[0] || node_match[node_index].map_refs[1] )
       {
         /* match is always single output here */
-        auto const& cut = cuts[node_index][node_match[node_index].best_cut[0]];
+        auto const& cut = cuts[node_index][node_match[node_index].best_cut[selected_phase]];
         uint8_t use_phase = node_match[node_index].best_gate[0] != nullptr ? 0 : 1;
         best_exact_area[j] = cut_deref<SwitchActivity>( cut, ntk.index_to_node( node_index ), use_phase );
 
         /* mapping a non referenced phase */
-        if ( node_match[node_index].map_refs[selected_phase] == 0 )
-          best_exact_area[j] += lib_inv_area;
+        if ( node_match[node_index].map_refs[selected_phase ^ 1] )
+          best_exact_area[j] += SwitchActivity ? switch_activity[node_index] : lib_inv_area;
       }
     }
 
     /* perform mapping */
     bool mapped_multioutput = false;
-    mapped_multioutput = match_multioutput_exact_core<SwitchActivity>( tuple_data, best_exact_area );
+    if ( live_output( tuple_data[0].node_index ) && live_output( tuple_data[1].node_index ) )
+      mapped_multioutput = match_multioutput_exact_core<SwitchActivity>( tuple_data, std::accumulate( best_exact_area.begin(), best_exact_area.end(), 0.0f ) );
 
     /* if "same match" and used in the cover reference the leaves (topo order) */
     for ( auto j = 0; j < max_multioutput_output_size; ++j )
@@ -3397,7 +3646,7 @@ private:
   }
 
   template<bool SwitchActivity>
-  inline bool match_multioutput_exact_core( multi_match_t const& tuple_data, std::array<float, max_multioutput_output_size>& best_exact_area )
+  inline bool match_multioutput_exact_core( multi_match_t const& tuple_data, float best_cost )
   {
     /* get the cut representative */
     auto const& cut0 = cuts[tuple_data[0].node_index][tuple_data[0].cut_index];
@@ -3412,14 +3661,18 @@ private:
 
     uint8_t iteration_phase = cut0->supergates[0] == nullptr ? 1 : 0;
 
-    bool mapped_multioutput = false;
+    /* A late scalar target can require more slack than the current cover's bounds. */
+    double const target_gap = !SwitchActivity && ps.required_time > 0 && ps.required_times.empty()
+                                  ? std::max( 0.0, delay - ps.required_time ) : 0.0;
+    bool winner_meets_goal = false;
+    composed_gate<NInputs> const* winning_output = nullptr;
 
     /* iterate for each possible match */
     for ( auto i = 0; i < cut0->supergates[iteration_phase]->size(); ++i )
     {
       /* store local validity and comparison info */
       bool valid = true;
-      bool is_best = true;
+      bool meets_goal = true;
       bool respects_required = true;
       uint32_t it_counter = 0;
 
@@ -3461,6 +3714,10 @@ private:
           break;
         }
 
+        if ( arrival[j] + target_gap > node_data.required[phase[j]] ||
+             arrival[j] + lib_inv_delay + target_gap > node_data.required[phase[j] ^ 1] )
+          meets_goal = false;
+
         /* check required time of current solution */
         if ( node_data.arrival[phase[j]] > node_data.required[phase[j]] )
           respects_required = false;
@@ -3484,28 +3741,32 @@ private:
         }
 
         /* Add output inverter cost if mapping a non referenced phase */
-        if ( node_data.map_refs[phase[j]] == 0 && node_data.map_refs[phase[j] ^ 1] > 0 )
+        if ( node_data.map_refs[phase[j] ^ 1] > 0 )
         {
-          area_exact[j] += lib_inv_area;
+          area_exact[j] += SwitchActivity ? switch_activity[node_index] : lib_inv_area;
         }
       }
 
-      /* check quality: TODO add output inverter in the cost if necessary */
-      float best_exact_area_total = 0;
-      float area_exact_total = 0;
-      for ( auto j = 0; j < max_multioutput_output_size; ++j )
-      {
-        best_exact_area_total += best_exact_area[j];
-        area_exact_total += area_exact[j];
-      }
-
-      /* not better than individual gates */
-      if ( !valid || ( area_exact_total > best_exact_area_total - epsilon && respects_required ) )
-      {
+      if ( !valid )
         continue;
-      }
 
-      mapped_multioutput = true;
+      /* Compare wirings of one cell against the tighter goal first. Within
+         the same timing class, bound ties by the cheapest accepted wiring. */
+      auto const* output = ( *cut0->supergates[iteration_phase] )[i].root;
+      bool const same_cell = !SwitchActivity && output == winning_output;
+      float const cost = std::accumulate( area_exact.begin(), area_exact.end(), 0.0f );
+      if ( same_cell && meets_goal != winner_meets_goal )
+      {
+        if ( !meets_goal )
+          continue;
+      }
+      else if ( ( ( !SwitchActivity && winning_output != nullptr ) || respects_required ) &&
+                cost > best_cost + ( same_cell ? epsilon : -epsilon ) )
+        continue;
+
+      best_cost = same_cell && meets_goal == winner_meets_goal ? std::min( best_cost, cost ) : cost;
+      winning_output = output;
+      winner_meets_goal = meets_goal;
 
       /* commit multi-output gate (topo order) */
       for ( uint32_t j = 0; j < max_multioutput_output_size; ++j )
@@ -3517,12 +3778,6 @@ private:
         supergate<NInputs> const& gate = ( *( cut->supergates[phase_inverted] ) )[i];
 
         uint8_t mapped_phase = phase[j];
-        best_exact_area[j] = area_exact[j];
-
-        if ( node_data.map_refs[phase[j]] == 0 && node_data.map_refs[phase[j] ^ 1] > 0 )
-        {
-          best_exact_area[j] += lib_inv_area;
-        }
 
         /* write data */
         node_data.multioutput_match[mapped_phase] = true;
@@ -3543,11 +3798,11 @@ private:
         node_data.area[mapped_phase] = area[j]; /* partial area contribution */
         node_data.flows[mapped_phase] = area_exact[j];
 
-        assert( node_data.arrival[mapped_phase] < node_data.required[mapped_phase] + epsilon );
+        assert( node_data.arrival[mapped_phase] <= node_data.required[mapped_phase] + epsilon );
       }
     }
 
-    return mapped_multioutput;
+    return winning_output != nullptr;
   }
 
   template<bool DO_AREA>
@@ -3815,15 +4070,15 @@ private:
   }
 
   template<bool SwitchActivity>
-  float cut_ref( cut_t const& cut, node<Ntk> const& n, uint8_t phase )
+  double cut_ref( cut_t const& cut, node<Ntk> const& n, uint8_t phase )
   {
     auto const& node_data = node_match[ntk.node_to_index( n )];
-    float count;
+    double count;
 
     if constexpr ( SwitchActivity )
       count = switch_activity[ntk.node_to_index( n )];
     else
-      count = node_data.area[phase];
+      count = marginal_area<true>( ntk.node_to_index( n ), phase );
 
     /* don't touch box */
     if constexpr ( has_is_dont_touch_v<Ntk> )
@@ -3854,7 +4109,7 @@ private:
             if constexpr ( SwitchActivity )
               count += switch_activity[leaf];
             else
-              count += lib_inv_area;
+              count += inverter_area();
           }
         }
         else
@@ -3879,7 +4134,7 @@ private:
           if constexpr ( SwitchActivity )
             count += switch_activity[leaf];
           else
-            count += lib_inv_area;
+            count += inverter_area();
         }
       }
       else
@@ -3895,15 +4150,15 @@ private:
   }
 
   template<bool SwitchActivity>
-  float cut_deref( cut_t const& cut, node<Ntk> const& n, uint8_t phase )
+  double cut_deref( cut_t const& cut, node<Ntk> const& n, uint8_t phase )
   {
     auto const& node_data = node_match[ntk.node_to_index( n )];
-    float count;
+    double count;
 
     if constexpr ( SwitchActivity )
       count = switch_activity[ntk.node_to_index( n )];
     else
-      count = node_data.area[phase];
+      count = marginal_area<true>( ntk.node_to_index( n ), phase );
 
     /* don't touch box */
     if constexpr ( has_is_dont_touch_v<Ntk> )
@@ -3934,7 +4189,7 @@ private:
             if constexpr ( SwitchActivity )
               count += switch_activity[leaf];
             else
-              count += lib_inv_area;
+              count += inverter_area();
           }
         }
         else
@@ -3952,7 +4207,7 @@ private:
           if constexpr ( SwitchActivity )
             count += switch_activity[leaf];
           else
-            count += lib_inv_area;
+            count += inverter_area();
         }
         /* Recursive dereferencing */
         if ( !node_match[leaf].map_refs[0] && !node_match[leaf].map_refs[1] )
@@ -3978,7 +4233,7 @@ private:
   {
     tmp_visited.clear();
 
-    float count = cut_ref_visit<SwitchActivity>( cut, n, phase );
+    float count = cut_ref_visit<SwitchActivity, true>( cut, n, phase );
 
     /* dereference visited */
     for ( auto s : tmp_visited )
@@ -3990,7 +4245,7 @@ private:
     return count;
   }
 
-  template<bool SwitchActivity>
+  template<bool SwitchActivity, bool CandidateRoot = false>
   float cut_ref_visit( cut_t const& cut, node<Ntk> const& n, uint8_t phase )
   {
     auto const& node_data = node_match[ntk.node_to_index( n )];
@@ -3999,7 +4254,7 @@ private:
     if constexpr ( SwitchActivity )
       count = switch_activity[ntk.node_to_index( n )];
     else
-      count = node_data.area[phase];
+      count = CandidateRoot ? node_data.area[phase] : marginal_area( ntk.node_to_index( n ), phase );
 
     /* don't touch box */
     if constexpr ( has_is_dont_touch_v<Ntk> )
@@ -4239,7 +4494,7 @@ private:
         }
 
         /* count multioutput gates */
-        if ( ps.map_multioutput && node_tuple_match[index].lowest_index && node_data.multioutput_match[phase] )
+        if ( node_data.multioutput_match[phase] && owns_cell( index ) )
         {
           ++multioutput_count;
         }
@@ -4252,7 +4507,7 @@ private:
         create_lut_for_gate( res, old2new, index, phase );
 
         /* count multioutput gates */
-        if ( ps.map_multioutput && node_tuple_match[index].lowest_index && node_data.multioutput_match[phase] )
+        if ( node_data.multioutput_match[phase] && owns_cell( index ) )
         {
           ++multioutput_count;
         }
@@ -4352,7 +4607,7 @@ private:
         {
           assert( node_data.same_match == true );
 
-          if ( node_tuple_match[index].has_info && node_tuple_match[index].lowest_index )
+          if ( owns_cell( index ) )
           {
             ++multioutput_count;
             create_block_for_gate( res, old2new, index, phase, genlib_to_cell );

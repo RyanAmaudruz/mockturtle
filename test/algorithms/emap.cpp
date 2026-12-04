@@ -6,6 +6,7 @@
 #include <lorina/genlib.hpp>
 #include <lorina/super.hpp>
 #include <mockturtle/algorithms/emap.hpp>
+#include <mockturtle/algorithms/simulation.hpp>
 #include <mockturtle/generators/arithmetic.hpp>
 #include <mockturtle/io/genlib_reader.hpp>
 #include <mockturtle/io/super_reader.hpp>
@@ -378,17 +379,20 @@ TEST_CASE( "Emap on multiplier with multi-output gates", "[emap]" )
   emap_stats st;
   binding_view<klut_network> luts = emap_klut( aig, lib, ps, &st );
 
+  default_simulator<kitty::dynamic_truth_table> sim( aig.num_pis() );
+  CHECK( simulate<kitty::dynamic_truth_table>( luts, sim ) == simulate<kitty::dynamic_truth_table>( aig, sim ) );
+
   const float eps{ 0.005f };
 
   CHECK( luts.size() == 235u );
   CHECK( luts.num_pis() == 16u );
   CHECK( luts.num_pos() == 16u );
   CHECK( luts.num_gates() == 217u );
-  CHECK( st.area > 612.0f - eps );
-  CHECK( st.area < 612.0f + eps );
+  CHECK( st.area > 610.0f - eps );
+  CHECK( st.area < 610.0f + eps );
   CHECK( st.delay > 33.60f - eps );
   CHECK( st.delay < 33.60f + eps );
-  CHECK( st.multioutput_gates == 40 );
+  CHECK( st.multioutput_gates == 39 );
 }
 
 TEST_CASE( "Emap with inverters", "[emap]" )
